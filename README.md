@@ -1,83 +1,147 @@
-# Sample Hardhat3 Project (`node:test` and `viem`)
+# Subscription Escrow
 
-This project showcases a Hardhat3 project using the native Node.js test runner (`node:test`) and the `viem` library for Monad Testnet interactions.
+On-chain escrow for ERC20 subscription payments. A subscriber deposits tokens upfront; a designated provider claims one billing amount every 30 days; the subscriber can cancel anytime and recover unused funds.
 
-To learn more about Hardhat3, please visit the [Getting Started guide](https://hardhat.org/docs/getting-started#getting-started-with-hardhat-3). To share your feedback, join our [Hardhat3](https://hardhat.org/hardhat3-beta-telegram-group) Telegram group or [open an issue](https://github.com/NomicFoundation/hardhat/issues/new) in our GitHub issue tracker.
+Built with [Hardhat 3](https://hardhat.org/docs/getting-started#getting-started-with-hardhat-3), OpenZeppelin, and [viem](https://viem.sh/) integration tests on Monad-compatible networks.
 
-## Project Overview
+## Architecture
 
-This example project includes:
+```mermaid
+flowchart TB
+    subgraph Actors
+        S[Subscriber]
+        P[Provider]
+        O[Contract Owner]
+    end
 
-- A simple Hardhat configuration file.
-- Foundry-compatible Solidity unit tests.
-- TypeScript integration tests using [`node:test`](nodejs.org/api/test.html), the new Node.js native test runner, and [`viem`](https://viem.sh/).
-- Examples demonstrating how to connect to different types of networks, including locally simulating OP mainnet.
+    subgraph External
+        T[(ERC20 Token<br/>e.g. USDC)]
+    end
 
-## Usage
+    subgraph OnChain["SubscriptionEscrow"]
+        direction TB
+        MAP["subscriptions[subscriber]<br/>provider · token · billingAmount<br/>balance · startedAt · lastClaimAt · active"]
+        GUARD["Ownable · Pausable · ReentrancyGuard"]
+    end
 
-### Running Tests
+    S -->|"approve + subscribe(deposit)"| T
+    T -->|"safeTransferFrom"| OnChain
+    OnChain --> MAP
 
-To run all the tests in the project, execute the following command:
+    P -->|"claim(subscriber)<br/>once per 30-day period"| OnChain
+    OnChain -->|"safeTransfer(billingAmount)"| P
+
+    S -->|"cancel()"| OnChain
+    OnChain -->|"safeTransfer(remaining balance)"| S
+
+    O -->|"pause() / unpause()"| GUARD
+    GUARD -.->|"blocks subscribe & claim"| OnChain
+    GUARD -.->|"cancel always allowed"| OnChain
+
+    style OnChain fill:#1a1a2e,stroke:#4a9eff,color:#eee
+    style T fill:#0f3460,stroke:#4a9eff,color:#eee
+```
+
+### Component roles
+
+| Component | Responsibility |
+|-----------|----------------|
+| **Subscriber** | Deposits ERC20 via `subscribe`, holds one active subscription per address, can `cancel` for a full refund of unused balance |
+| **Provider** | Calls `claim(subscriber)` to receive one `billingAmount` per 30-day billing period |
+| **Owner** | Emergency `pause` / `unpause` of new subscriptions and claims |
+| **SubscriptionEscrow** | Holds escrowed tokens, enforces schedule and access control, emits lifecycle events |
+
+### Subscription lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: subscribe()
+    Active --> Active: claim() after 30 days\n(balance ≥ billingAmount)
+    Active --> Inactive: claim() leaves balance < billingAmount
+    Active --> Refunded: cancel()
+    Inactive --> [*]
+    Refunded --> [*]
+
+    note right of Active
+        pause() blocks subscribe & claim
+        cancel() works even when paused
+    end note
+```
+
+### Core flows
+
+1. **Subscribe** — Subscriber approves the escrow contract, then calls `subscribe(token, provider, billingAmount, depositAmount)`. Tokens move into escrow; `lastClaimAt` is set to `block.timestamp` (first claim is available after 30 days).
+2. **Claim** — Provider calls `claim(subscriber)` after each billing period. One `billingAmount` is transferred to the provider; the subscription auto-deactivates when the remaining balance is less than one full billing period.
+3. **Cancel** — Subscriber calls `cancel()` to receive all remaining escrowed tokens. Works even while the contract is paused.
+
+## User stories
+
+### Subscriber
+
+| ID | Story | Acceptance criteria |
+|----|-------|---------------------|
+| US-1 | As a **subscriber**, I want to **prepay for a subscription in ERC20** so that my provider is paid on a predictable schedule without recurring approvals. | I can call `subscribe` with a token, provider, monthly amount, and deposit; tokens are held in escrow; I see a `Subscribed` event. |
+| US-2 | As a **subscriber**, I want to **cancel anytime** so that I recover funds I have not yet paid out to the provider. | `cancel()` returns my full remaining balance; subscription becomes inactive; `Cancelled` event is emitted. |
+| US-3 | As a **subscriber**, I want to **cancel even during an emergency pause** so that I am never locked out of my unused funds. | `cancel()` succeeds while `subscribe` and `claim` are paused. |
+| US-4 | As a **subscriber**, I want **only one active subscription per wallet** so that escrow accounting stays simple and unambiguous. | A second `subscribe` while active reverts with `AlreadyActiveSubscription`. |
+
+### Provider
+
+| ID | Story | Acceptance criteria |
+|----|-------|---------------------|
+| US-5 | As a **provider**, I want to **claim my fee once per billing period** so that I am paid for service delivered on a monthly cadence. | Only my address can `claim` for my subscribers; each claim transfers exactly `billingAmount`; next claim is blocked until 30 days after the previous claim (`ClaimTooEarly` otherwise). |
+| US-6 | As a **provider**, I want the subscription to **end automatically** when prepaid funds run out so that I do not claim against an exhausted balance. | After a claim that leaves `balance < billingAmount`, the subscription is marked inactive. |
+
+### Contract owner
+
+| ID | Story | Acceptance criteria |
+|----|-------|---------------------|
+| US-7 | As the **contract owner**, I want to **pause new subscriptions and claims** in an emergency so that we can respond to incidents without trapping subscriber refunds. | `pause()` blocks `subscribe` and `claim`; `unpause()` restores them; `cancel` remains available. |
+
+### Integrator / observer
+
+| ID | Story | Acceptance criteria |
+|----|-------|---------------------|
+| US-8 | As an **integrator**, I want to **read subscription state on-chain** so that my app can show balance, next claim time, and active status. | `getSubscription(subscriber)` returns provider, token, amounts, timestamps, `active`, and `nextClaimAt`. |
+
+## Contract
+
+| Item | Value |
+|------|-------|
+| Contract | `contracts/SubscriptionEscrow.sol` |
+| Billing period | 30 days (`BILLING_PERIOD`) |
+| Dependencies | OpenZeppelin `SafeERC20`, `Ownable`, `Pausable`, `ReentrancyGuard` |
+| Fee-on-transfer | Deposit amount is measured by balance delta (transfer-safe) |
+
+## Development
+
+### Prerequisites
+
+- Node.js 18+
+- Copy `.env.example` to `.env` and set `PRIVATE_KEY` (and `ETHERSCAN_API_KEY` for verification) when deploying to live networks.
+
+### Install
+
+```shell
+npm install
+```
+
+### Run tests
 
 ```shell
 npx hardhat test
 ```
 
-You can also selectively run the Solidity or `node:test` tests:
+Run only the Node.js / viem integration tests:
 
 ```shell
-npx hardhat test solidity
 npx hardhat test nodejs
 ```
 
-### Deployment
+### Networks
 
-This project includes an example Ignition module to deploy the contract. You can deploy this module to a locally simulated chain, Monad Testnet, or Monad Mainnet.
+The Hardhat config includes local simulation, [Monad Testnet](https://testnet-rpc.monad.xyz) (`chainId: 10143`), and [Monad Mainnet](https://rpc.monad.xyz) (`chainId: 143`).
 
-#### Deploy to Local Chain
+## License
 
-To run the deployment to a local chain:
-
-```shell
-npx hardhat ignition deploy ignition/modules/Counter.ts
-```
-
-#### Deploy to Monad Testnet
-
-To run the deployment to Monad Testnet, you need an account with funds to send the transaction. The provided Hardhat configuration includes a Configuration Variable called `PRIVATE_KEY`, which you can use to set the private key of the account you want to use.
-
-You can set the `PRIVATE_KEY` variable using the `hardhat-keystore` plugin or by setting it as an environment variable.
-
-To set the `PRIVATE_KEY` config variable using `hardhat-keystore`:
-
-```shell
-npx hardhat keystore set PRIVATE_KEY
-```
-
-After setting the variable, you can run the deployment to Monad Testnet:
-
-```shell
-npx hardhat ignition deploy ignition/modules/Counter.ts --network monadTestnet
-```
-
-To verify the deployed contract on Monad Testnet:
-
-```shell
-npx hardhat verify <CONTRACT_ADDRESS> --network monadTestnet
-```
-
-#### Deploy to Monad Mainnet
-
-To run the deployment to Monad Mainnet, ensure you have set your `PRIVATE_KEY` as described above.
-
-Deploy to Monad Mainnet:
-
-```shell
-npx hardhat ignition deploy ignition/modules/Counter.ts --network monadMainnet
-```
-
-To verify the deployed contract on Monad Mainnet:
-
-```shell
-npx hardhat verify <CONTRACT_ADDRESS> --network monadMainnet
-```
+MIT — see `SPDX-License-Identifier` in contract source.

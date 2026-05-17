@@ -2,8 +2,14 @@ import hardhatToolboxViemPlugin from "@nomicfoundation/hardhat-toolbox-viem";
 import { defineConfig } from "hardhat/config";
 import "dotenv/config";
 
-const PRIVATE_KEY = process.env.PRIVATE_KEY || "";
+const PRIVATE_KEY =
+  process.env.PRIVATE_KEY ||
+  process.env.MONAD_TESTNET_PRIVATE_KEY ||
+  process.env.MONAD_MAINNET_PRIVATE_KEY ||
+  "";
 const ETHERSCAN_API_KEY = process.env.ETHERSCAN_API_KEY || "";
+
+const ACCOUNTS = PRIVATE_KEY !== "" ? [PRIVATE_KEY] : [];
 
 export default defineConfig({
   plugins: [hardhatToolboxViemPlugin],
@@ -23,13 +29,13 @@ export default defineConfig({
     monadTestnet: {
       type: "http",
       url: "https://testnet-rpc.monad.xyz",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
       chainId: 10143,
     },
     monadMainnet: {
       type: "http",
       url: "https://rpc.monad.xyz",
-      accounts: [PRIVATE_KEY],
+      accounts: ACCOUNTS,
       chainId: 143,
     },
   },
